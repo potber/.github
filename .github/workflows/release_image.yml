@@ -49,11 +49,54 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Calls the API directly because BunnyWay/actions/container-update-image only reports the
+      # HTTP status and drops the response body, which holds the actual reason for a failure.
       - name: Update container image
-        uses: BunnyWay/actions/container-update-image@931a74b9c45ea9f9f01435fbbf1649830e67d3b3 # main, 2026-10-12
-        with:
-          api_key: ${{ secrets.BUNNYNET_API_KEY }}
-          app_id: ${{ inputs.bunny_app_id }}
-          container: ${{ inputs.bunny_container || github.event.repository.name }}
+        shell: bash
+        env:
+          BUNNY_API_URL: https://api.bunny.net/mc
+          BUNNYNET_API_KEY: ${{ secrets.BUNNYNET_API_KEY }}
+          APP_ID: ${{ inputs.bunny_app_id }}
+          CONTAINER: ${{ inputs.bunny_container || github.event.repository.name }}
           # Same tag the build pushed: semver on release tags, main-<date>-<time>-<sha> on main.
-          image_tag: ${{ needs.get_metadata.outputs.image_version }}
+          IMAGE_TAG: ${{ needs.get_metadata.outputs.image_version }}
+        run: |
+          set -euo pipefail
+          response="$(mktemp)"
+
+          fail() {
+            echo "::error title=Bunny deploy failed::$1"
+            exit 1
+          }
+
+          # request <description> <curl args...>: stores the body in $response, fails unless HTTP 200.
+          # Successful bodies are never printed: they contain the app's environment variables.
+          request() {
+            local description="$1" status reason
+            shift
+            status="$(curl -sS --max-time 60 -o "$response" -w '%{http_code}' \
+              -H "AccessKey: $BUNNYNET_API_KEY" -H 'Accept: application/json' "$@")" \
+              || fail "$description: could not reach the Bunny API."
+            if [[ "$status" == 200 ]]; then
+              return
+            fi
+            # Prefer the known error fields, otherwise fall back to the raw body.
+            reason="$(jq -r '[.title, .detail, .message // .Message, (.errors[]? | "\(.field // "error"): \(.message)")]
+              | map(select(. != null and . != "")) | join(" - ") | gsub("[\r\n]+"; " ")' "$response" 2>/dev/null)" \
+              || reason="$(head -c 500 "$response" | tr '\r\n' '  ')"
+            fail "$description: HTTP $status - ${reason:-empty response body}"
+          }
+
+          request "Could not read app $APP_ID" "$BUNNY_API_URL/apps/$APP_ID"
+          container_id="$(jq -r --arg name "$CONTAINER" \
+            '[.containerTemplates[] | select(.name == $name) | .id] | if length == 1 then .[0] else "" end' "$response")"
+          if [[ -z "$container_id" ]]; then
+            fail "Expected exactly one container named '$CONTAINER' in app $APP_ID."
+          fi
+
+          echo "Updating container '$CONTAINER' ($container_id) to tag '$IMAGE_TAG'"
+          request "Could not update container '$CONTAINER' to tag '$IMAGE_TAG'" \
+            -X PATCH -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg id "$container_id" --arg tag "$IMAGE_TAG" '{id: $id, imageTag: $tag}')" \
+            "$BUNNY_API_URL/apps/$APP_ID/containers/$container_id"
+          echo "Container updated."
